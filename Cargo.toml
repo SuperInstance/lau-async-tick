@@ -1,9 +1,10 @@
 [package]
 name = "lau-async-tick"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "THE async tick engine — non-blocking tick processing with priority queues"
+description = "Synchronous tick-based task engine with priority queues (not async)"
 license = "MIT"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/"]
 repository = "https://github.com/SuperInstance/lau-async-tick"
 
 [dependencies]

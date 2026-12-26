@@ -1,14 +1,14 @@
 # lau-async-tick
 
-A synchronous tick-based task engine with priority queues, handler dispatch, delegation, and escalation — designed for game-agent simulation loops where tasks are processed in discrete ticks with configurable priority ordering.
+A synchronous (not async) tick-based task engine with priority queues, handler dispatch, delegation, and escalation — designed for game-agent simulation loops where tasks are processed in discrete ticks with configurable priority ordering.
 
-> **55 tests** · depends on `serde` + `serde_json`
+> depends on `serde` + `serde_json`
 
 ---
 
 ## What This Does
 
-This crate provides a **tick engine** — a single-threaded, non-blocking task processor that:
+This crate provides a **tick engine** — a single-threaded task processor that:
 
 1. **Enqueues** tasks with priorities into a binary heap.
 2. **Dispatches** each task to a registered handler on each tick cycle.
@@ -26,7 +26,7 @@ A **tick** is one discrete time step. During a tick:
 
 1. All pending tasks are moved into a max-heap (priority queue).
 2. Tasks are popped from highest to lowest priority and dispatched to their handler.
-3. If a handler **delegates** (produces a new task), it's re-enqueued and processed in the *same* tick cycle.
+3. If a handler **delegates** (produces a new task), it's re-enqueued and processed in the *same* tick cycle, up to 1000 per tick; the rest run next tick.
 4. Results are collected into a `TickResult` with counts and actions.
 
 This gives you deterministic, priority-ordered task processing without the complexity of async runtimes. The engine tracks cumulative statistics (total tasks processed, escalation count, average tasks per tick, duration) via `TickEngineStats`.
@@ -37,7 +37,7 @@ This gives you deterministic, priority-ordered task processing without the compl
 
 ```toml
 [dependencies]
-lau-async-tick = { git = "https://github.com/SuperInstance/lau-async-tick" }
+lau-async-tick = "0.2"
 ```
 
 Dependencies: `serde`, `serde_json`.
@@ -84,7 +84,7 @@ engine.enqueue(TickTask::new(TickTaskType::ConservationCheck));
 // 5. Process one tick
 let result = engine.tick();
 println!("{}", result.summary());
-// tick 1 | processed: 2 | deferred: 0 | escalated: 0 | actions: 2 | 15µs
+// tick 1 | processed: 2 | deferred: 0 | escalated: 0 | actions: 2 | 15µs   (time varies)
 
 // 6. Check cumulative stats
 let stats = engine.stats();
@@ -109,7 +109,7 @@ println!("total tasks: {}", stats.total_tasks_processed);
 
 ### Priority
 
-```rust
+```text
 pub enum TickPriority {
     Critical(u32),  // Highest: Critical(1) < Critical(10), order value = 2000 + n
     High,           // order value = 1000
@@ -123,7 +123,7 @@ Tasks with higher priority values are processed first within a tick.
 
 ### Task Types
 
-```rust
+```text
 pub enum TickTaskType {
     MessageReceived,      // urgent
     MessageRouted,
@@ -146,20 +146,20 @@ pub enum TickTaskType {
 
 | Method | Description |
 |---|---|
-| `new(interval_ms)` | Create engine with given tick interval |
+| `new(interval_ms)` | Create engine; the interval is stored for the caller, `run` does not sleep |
 | `register_handler(type, handler)` | Register a `TickHandler` for a task type |
 | `enqueue(task)` | Add task to the priority queue |
 | `tick()` | Process one tick cycle → `TickResult` |
-| `run(max_ticks)` | Run multiple ticks (until empty or max reached) |
-| `drain()` | Process all pending tasks |
+| `run(max_ticks)` | Run ticks until empty, max reached, or 1000 ticks |
+| `drain()` | Same as `run(None)`; check `queue_len()` for what is left |
 | `stats()` | Get cumulative `TickEngineStats` |
-| `queue_len()` | Number of pending tasks |
+| `queue_len()` | Number of queued and deferred tasks |
 | `context_mut()` | Mutable reference to shared `TickContext` |
 | `set_context(ctx)` | Replace the entire context |
 
 ### TickHandler Trait
 
-```rust
+```text
 pub trait TickHandler: Send + Sync {
     fn task_type(&self) -> TickTaskType;
     fn handle(&self, task: &TickTask, ctx: &TickContext) -> Result<TickAction, TickError>;
@@ -173,7 +173,8 @@ pub trait TickHandler: Send + Sync {
 | `Processed(msg)` | Task completed, counted as processed |
 | `Delegated { to, task }` | Spawn a new task — re-enqueued in the same tick cycle |
 | `Escalated { reason, room }` | Task escalated, counted separately |
-| `Deferred(ticks)` | Task deferred, not re-enqueued |
+| `Deferred(ticks)` | Task runs again after that many ticks (at least one)
+| `Failed { task, error }` | Set by the engine when a handler errors or is missing; counted in `tasks_failed` |
 | `Noop` | No-op, counted as processed |
 
 ### Built-in Handlers
@@ -198,7 +199,7 @@ pub trait TickHandler: Send + Sync {
 
 ### Tick Cycle
 
-```
+```text
 ┌─────────────────────────────────────┐
 │              tick()                  │
 │                                     │
@@ -228,7 +229,9 @@ Delegated tasks are collected during each pass and re-enqueued for another pass 
 | High | 1000 |
 | Critical(n) | 2000 + n |
 
-The `BinaryHeap<TickTask>` is a max-heap, so `Critical(10)` tasks are processed before `High`, which is before `Normal`, etc.
+Tasks of equal priority run in the order they were queued.
+
+The `BinaryHeap` is a max-heap, so `Critical(10)` tasks are processed before `High`, which is before `Normal`, etc.
 
 ### Task IDs
 
@@ -276,4 +279,4 @@ This models perturbations in room gravity decaying toward equilibrium.
 
 ## License
 
-MIT or Apache-2.0 (at your option).
+MIT
