@@ -2,8 +2,12 @@
 //!
 //! THE async tick engine — non-blocking tick processing with priority queues.
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
-use std::cmp::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -24,9 +28,9 @@ pub enum TickPriority {
 }
 
 impl TickPriority {
-    fn order_value(&self) -> u32 {
+    fn order_value(&self) -> u64 {
         match self {
-            TickPriority::Critical(n) => 2000 + *n,
+            TickPriority::Critical(n) => 2000 + u64::from(*n),
             TickPriority::High => 1000,
             TickPriority::Normal => 500,
             TickPriority::Low => 100,
@@ -69,7 +73,10 @@ pub enum TickTaskType {
 
 impl TickTaskType {
     pub fn is_urgent(&self) -> bool {
-        matches!(self, TickTaskType::Escalation | TickTaskType::MessageReceived)
+        matches!(
+            self,
+            TickTaskType::Escalation | TickTaskType::MessageReceived
+        )
     }
 }
 
@@ -174,9 +181,21 @@ impl std::error::Error for TickError {}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TickAction {
     Processed(String),
-    Delegated { to: String, task: Box<TickTask> },
-    Escalated { reason: String, room: Option<String> },
+    Delegated {
+        to: String,
+        task: Box<TickTask>,
+    },
+    Escalated {
+        reason: String,
+        room: Option<String>,
+    },
     Deferred(u64),
+    /// The handler returned an error, or there is no handler. The task is kept
+    /// here so that it can be looked at or queued again.
+    Failed {
+        task: Box<TickTask>,
+        error: TickError,
+    },
     Noop,
 }
 
@@ -186,9 +205,15 @@ impl TickAction {
             TickAction::Processed(msg) => format!("Processed: {msg}"),
             TickAction::Delegated { to, .. } => format!("Delegated to {to}"),
             TickAction::Escalated { reason, room } => {
-                format!("Escalated: {reason}{}", room.as_deref().map(|r| format!(" (room: {r})")).unwrap_or_default())
+                format!(
+                    "Escalated: {reason}{}",
+                    room.as_deref()
+                        .map(|r| format!(" (room: {r})"))
+                        .unwrap_or_default()
+                )
             }
             TickAction::Deferred(ticks) => format!("Deferred for {ticks} ticks"),
+            TickAction::Failed { task, error } => format!("Failed {}: {error}", task.id),
             TickAction::Noop => "Noop".to_string(),
         }
     }
@@ -243,6 +268,8 @@ pub struct TickResult {
     pub tasks_processed: u32,
     pub tasks_deferred: u32,
     pub tasks_escalated: u32,
+    #[serde(default)]
+    pub tasks_failed: u32,
     pub actions: Vec<(TickTaskType, TickAction)>,
     pub duration_us: u64,
 }
@@ -279,10 +306,19 @@ pub struct TickEngineStats {
 // TickEngine — THE main loop
 // ---------------------------------------------------------------------------
 
+/// Delegated tasks run in the same tick up to this many; the rest wait.
+pub const MAX_DELEGATIONS_PER_TICK: usize = 1000;
+/// Most ticks one call to `run` or `drain` performs.
+pub const MAX_RUN_TICKS: u64 = 1000;
+
+/// Heap entry: highest priority first, then first queued first.
+type Queued = (TickTask, Reverse<u64>);
+
 pub struct TickEngine {
     pub tick_interval_ms: u64,
-    pending: Vec<TickTask>,
-    priority_queue: BinaryHeap<TickTask>,
+    priority_queue: BinaryHeap<Queued>,
+    deferred: Vec<(u64, TickTask)>,
+    queued: u64,
     handlers: HashMap<TickTaskType, Box<dyn TickHandler>>,
     tick_count: u64,
     pub start_time: u64,
@@ -299,8 +335,9 @@ impl TickEngine {
     pub fn new(interval_ms: u64) -> Self {
         Self {
             tick_interval_ms: interval_ms,
-            pending: Vec::new(),
             priority_queue: BinaryHeap::new(),
+            deferred: Vec::new(),
+            queued: 0,
             handlers: HashMap::new(),
             tick_count: 0,
             start_time: now_ms(),
@@ -317,7 +354,8 @@ impl TickEngine {
     }
 
     pub fn enqueue(&mut self, task: TickTask) {
-        self.priority_queue.push(task);
+        self.queued += 1;
+        self.priority_queue.push((task, Reverse(self.queued)));
     }
 
     pub fn context_mut(&mut self) -> &mut TickContext {
@@ -334,71 +372,77 @@ impl TickEngine {
         self.tick_count += 1;
         self.context.tick = self.tick_count;
 
-        // Move pending into priority queue
-        for task in self.pending.drain(..) {
-            self.priority_queue.push(task);
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred)
+            .into_iter()
+            .partition(|(at, _)| *at <= self.tick_count);
+        self.deferred = waiting;
+        for (_, task) in due {
+            self.enqueue(task);
         }
-
         let mut result = TickResult {
             tick: self.tick_count,
             tasks_processed: 0,
             tasks_deferred: 0,
             tasks_escalated: 0,
+            tasks_failed: 0,
             actions: Vec::new(),
             duration_us: 0,
         };
 
-        // Collect delegated tasks to process after current batch
-        let mut delegated_tasks: Vec<TickTask> = Vec::new();
-        let mut batch_remaining = true;
-
-        while batch_remaining {
-            batch_remaining = false;
-            // Process current queue
-            while let Some(task) = self.priority_queue.pop() {
+        // Delegated tasks run after the current batch
+        let mut delegated: Vec<TickTask> = Vec::new();
+        let mut delegations = 0;
+        loop {
+            while let Some((task, _)) = self.priority_queue.pop() {
                 let task_type = task.task_type.clone();
-                let action = match self.handlers.get(&task_type) {
+                let outcome = match self.handlers.get(&task_type) {
                     Some(handler) => handler.handle(&task, &self.context),
                     None => Err(TickError::UnknownTaskType(format!("{task_type:?}"))),
                 };
-
-                match action {
-                    Ok(act) => {
-                        match &act {
-                            TickAction::Deferred(_) => result.tasks_deferred += 1,
-                            TickAction::Escalated { .. } => {
-                                result.tasks_escalated += 1;
-                                self.total_escalations += 1;
-                            }
-                            TickAction::Delegated { task: delegated_task, .. } => {
-                                delegated_tasks.push((**delegated_task).clone());
-                            }
-                            TickAction::Processed(_) | TickAction::Noop => {
-                                result.tasks_processed += 1;
-                                self.total_tasks_processed += 1;
-                            }
-                        }
-                        *self.by_type.entry(task_type.clone()).or_insert(0) += 1;
-                        result.actions.push((task_type, act));
+                let action = outcome.unwrap_or_else(|error| TickAction::Failed {
+                    task: Box::new(task.clone()),
+                    error,
+                });
+                match &action {
+                    TickAction::Deferred(ticks) => {
+                        result.tasks_deferred += 1;
+                        let at = self.tick_count.saturating_add((*ticks).max(1));
+                        self.deferred.push((at, task));
                     }
-                    Err(_) => {
+                    TickAction::Escalated { .. } => {
+                        result.tasks_escalated += 1;
+                        self.total_escalations += 1;
+                    }
+                    TickAction::Delegated { task: next, .. } => delegated.push((**next).clone()),
+                    TickAction::Failed { .. } => result.tasks_failed += 1,
+                    TickAction::Processed(_) | TickAction::Noop => {
                         result.tasks_processed += 1;
                         self.total_tasks_processed += 1;
-                        *self.by_type.entry(task_type.clone()).or_insert(0) += 1;
-                        result.actions.push((task_type, TickAction::Processed("error".to_string())));
                     }
                 }
+                *self.by_type.entry(task_type.clone()).or_insert(0) += 1;
+                result.actions.push((task_type, action));
             }
 
-            // Re-enqueue delegated tasks and loop
-            if !delegated_tasks.is_empty() {
-                for task in delegated_tasks.drain(..) {
-                    self.priority_queue.push(task);
+            if delegated.is_empty() {
+                break;
+            }
+            let run_now = delegated.len().min(MAX_DELEGATIONS_PER_TICK - delegations);
+            delegations += run_now;
+            let later = delegated.split_off(run_now);
+            for task in delegated.drain(..) {
+                self.enqueue(task);
+            }
+            if !later.is_empty() {
+                // Over the limit: they wait for the next tick.
+                let at = self.tick_count + 1;
+                self.deferred
+                    .extend(later.into_iter().map(|task| (at, task)));
+                if run_now == 0 {
+                    break;
                 }
-                batch_remaining = true;
             }
         }
-
         let elapsed = t0.elapsed().as_micros() as u64;
         result.duration_us = elapsed;
         self.total_duration_us += elapsed;
@@ -408,10 +452,10 @@ impl TickEngine {
 
     /// Run multiple ticks, optionally capped.
     pub fn run(&mut self, max_ticks: Option<u64>) -> Vec<TickResult> {
-        let limit = max_ticks.unwrap_or(u64::MAX);
+        let limit = max_ticks.unwrap_or(u64::MAX).min(MAX_RUN_TICKS);
         let mut results = Vec::new();
         for _ in 0..limit {
-            if self.priority_queue.is_empty() && self.pending.is_empty() {
+            if self.queue_len() == 0 {
                 break;
             }
             results.push(self.tick());
@@ -430,7 +474,10 @@ impl TickEngine {
         } else {
             0.0
         };
-        let avg_dur = self.total_duration_us.checked_div(self.tick_count).unwrap_or(0);
+        let avg_dur = self
+            .total_duration_us
+            .checked_div(self.tick_count)
+            .unwrap_or(0);
         TickEngineStats {
             total_ticks: self.tick_count,
             total_tasks_processed: self.total_tasks_processed,
@@ -442,7 +489,7 @@ impl TickEngine {
     }
 
     pub fn queue_len(&self) -> usize {
-        self.priority_queue.len() + self.pending.len()
+        self.priority_queue.len() + self.deferred.len()
     }
 }
 
@@ -469,13 +516,23 @@ impl TickHandler for DeadbandCheckHandler {
     fn handle(&self, task: &TickTask, ctx: &TickContext) -> Result<TickAction, TickError> {
         let room_id = task.data.get("room_id").cloned().unwrap_or_default();
         if let Some(room) = ctx.rooms.get(&room_id) {
+            if !room.gravity.is_finite() || self.threshold.is_nan() {
+                return Err(TickError::HandlerFailed(format!(
+                    "room {room_id}: gravity or threshold is not a number"
+                )));
+            }
             if room.gravity.abs() > self.threshold {
                 return Ok(TickAction::Escalated {
-                    reason: format!("deadband breach: gravity={:.4} > threshold={:.4}", room.gravity, self.threshold),
+                    reason: format!(
+                        "deadband breach: gravity={:.4} > threshold={:.4}",
+                        room.gravity, self.threshold
+                    ),
                     room: Some(room_id),
                 });
             }
-            Ok(TickAction::Processed(format!("deadband ok for room {room_id}")))
+            Ok(TickAction::Processed(format!(
+                "deadband ok for room {room_id}"
+            )))
         } else {
             Err(TickError::ContextMissing(format!("room {room_id}")))
         }
@@ -501,13 +558,20 @@ impl TickHandler for GravityDecayHandler {
     fn handle(&self, task: &TickTask, _ctx: &TickContext) -> Result<TickAction, TickError> {
         let room_id = task.data.get("room_id").cloned().unwrap_or_default();
         if let Some(gravity_str) = task.data.get("gravity") {
-            let gravity: f64 = gravity_str.parse().unwrap_or(0.0);
+            let gravity: f64 = gravity_str.parse().unwrap_or(f64::NAN);
             let decayed = gravity * self.decay_factor;
+            if !decayed.is_finite() {
+                return Err(TickError::HandlerFailed(format!(
+                    "room {room_id}: gravity {gravity_str:?} or the decay factor is not a number"
+                )));
+            }
             Ok(TickAction::Processed(format!(
                 "room {room_id} gravity decayed: {gravity:.4} -> {decayed:.4}"
             )))
         } else {
-            Ok(TickAction::Processed(format!("room {room_id} no gravity to decay")))
+            Ok(TickAction::Processed(format!(
+                "room {room_id} no gravity to decay"
+            )))
         }
     }
 }
@@ -529,6 +593,11 @@ impl TickHandler for ConservationCheckHandler {
     }
 
     fn handle(&self, _task: &TickTask, ctx: &TickContext) -> Result<TickAction, TickError> {
+        if ctx.conservation_remaining.is_nan() || self.warn_threshold.is_nan() {
+            return Err(TickError::HandlerFailed(
+                "conservation budget or threshold is not a number".into(),
+            ));
+        }
         if ctx.conservation_remaining < self.warn_threshold {
             Ok(TickAction::Escalated {
                 reason: format!(
@@ -736,6 +805,7 @@ mod tests {
             tasks_processed: 5,
             tasks_deferred: 1,
             tasks_escalated: 0,
+            tasks_failed: 0,
             actions: vec![(TickTaskType::EnsignTick, TickAction::Noop)],
             duration_us: 42,
         };
@@ -778,13 +848,16 @@ mod tests {
             tick: 7,
             rooms: {
                 let mut m = HashMap::new();
-                m.insert("r1".to_string(), RoomState {
-                    id: "r1".to_string(),
-                    gravity: 0.5,
-                    alert: "hot".to_string(),
-                    tile_count: 3,
-                    last_active: 100,
-                });
+                m.insert(
+                    "r1".to_string(),
+                    RoomState {
+                        id: "r1".to_string(),
+                        gravity: 0.5,
+                        alert: "hot".to_string(),
+                        tile_count: 3,
+                        last_active: 100,
+                    },
+                );
                 m
             },
             ensigns: HashMap::new(),
@@ -828,7 +901,7 @@ mod tests {
         let mut engine = TickEngine::new(100);
         engine.enqueue(TickTask::new(TickTaskType::CorrelationScan));
         let result = engine.tick();
-        assert_eq!(result.tasks_processed, 1);
+        assert_eq!(result.tasks_failed, 1);
     }
 
     #[test]
@@ -858,7 +931,8 @@ mod tests {
 
         // Low priority first, then critical
         let low = TickTask::new(TickTaskType::CorrelationScan).with_priority(TickPriority::Low);
-        let crit = TickTask::new(TickTaskType::MessageReceived).with_priority(TickPriority::Critical(1));
+        let crit =
+            TickTask::new(TickTaskType::MessageReceived).with_priority(TickPriority::Critical(1));
 
         engine.enqueue(low);
         engine.enqueue(crit);
@@ -949,8 +1023,10 @@ mod tests {
     #[test]
     fn engine_set_context() {
         let mut engine = TickEngine::new(100);
-        let mut ctx = TickContext::default();
-        ctx.tick = 99;
+        let ctx = TickContext {
+            tick: 99,
+            ..Default::default()
+        };
         engine.set_context(ctx);
         // tick() will overwrite context.tick
         engine.tick();
@@ -982,10 +1058,7 @@ mod tests {
     #[test]
     fn engine_escalation_counted() {
         let mut engine = TickEngine::new(100);
-        engine.register_handler(
-            TickTaskType::Escalation,
-            Box::new(EscalateHandler),
-        );
+        engine.register_handler(TickTaskType::Escalation, Box::new(EscalateHandler));
         engine.enqueue(TickTask::new(TickTaskType::Escalation));
         let result = engine.tick();
         assert_eq!(result.tasks_escalated, 1);
@@ -1002,7 +1075,14 @@ mod tests {
         let ctx = TickContext {
             rooms: {
                 let mut m = HashMap::new();
-                m.insert("r1".to_string(), RoomState { id: "r1".to_string(), gravity: 0.5, ..Default::default() });
+                m.insert(
+                    "r1".to_string(),
+                    RoomState {
+                        id: "r1".to_string(),
+                        gravity: 0.5,
+                        ..Default::default()
+                    },
+                );
                 m
             },
             ..Default::default()
@@ -1021,7 +1101,14 @@ mod tests {
         let ctx = TickContext {
             rooms: {
                 let mut m = HashMap::new();
-                m.insert("r1".to_string(), RoomState { id: "r1".to_string(), gravity: 2.0, ..Default::default() });
+                m.insert(
+                    "r1".to_string(),
+                    RoomState {
+                        id: "r1".to_string(),
+                        gravity: 2.0,
+                        ..Default::default()
+                    },
+                );
                 m
             },
             ..Default::default()
@@ -1056,7 +1143,14 @@ mod tests {
         let ctx = TickContext {
             rooms: {
                 let mut m = HashMap::new();
-                m.insert("r1".to_string(), RoomState { id: "r1".to_string(), gravity: -1.5, ..Default::default() });
+                m.insert(
+                    "r1".to_string(),
+                    RoomState {
+                        id: "r1".to_string(),
+                        gravity: -1.5,
+                        ..Default::default()
+                    },
+                );
                 m
             },
             ..Default::default()
@@ -1246,7 +1340,11 @@ mod tests {
         );
         engine.context_mut().rooms.insert(
             "r1".to_string(),
-            RoomState { id: "r1".to_string(), gravity: 0.1, ..Default::default() },
+            RoomState {
+                id: "r1".to_string(),
+                gravity: 0.1,
+                ..Default::default()
+            },
         );
 
         engine.enqueue(TickTask::new(TickTaskType::EnsignTick));
@@ -1285,6 +1383,7 @@ mod tests {
             tasks_processed: 2,
             tasks_deferred: 0,
             tasks_escalated: 1,
+            tasks_failed: 0,
             actions: vec![],
             duration_us: 100,
         };
@@ -1326,10 +1425,7 @@ mod tests {
         fn handle(&self, task: &TickTask, _ctx: &TickContext) -> Result<TickAction, TickError> {
             Ok(TickAction::Delegated {
                 to: format!("{:?}", self.target_type),
-                task: Box::new(
-                    TickTask::new(self.target_type.clone())
-                        .with_data("from", &task.id),
-                ),
+                task: Box::new(TickTask::new(self.target_type.clone()).with_data("from", &task.id)),
             })
         }
     }
